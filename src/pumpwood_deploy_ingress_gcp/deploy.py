@@ -123,9 +123,7 @@ class IngressGCPGateway(BasePumpwoodDeployMicroservice):
                  target_service: str = "apigateway-nginx",
                  certificate_name: str | None = None,
                  health_check_path: str = (
-                     "/health-check/pumpwood-auth-app/"),
-                 firewall_allow_ips: list[str] | None = None,
-                 firewall_deny_ips: list[str] | None = None):
+                     "/health-check/pumpwood-auth-app/")):
         """Initialize GKE Gateway ingress deployment configuration.
 
         Args:
@@ -144,26 +142,12 @@ class IngressGCPGateway(BasePumpwoodDeployMicroservice):
             health_check_path (str):
                 HTTP path for the Gateway health check policy.
                 Defaults to ``/health-check/pumpwood-auth-app/``.
-            firewall_allow_ips (list[str] | None):
-                CIDRs allowed to reach the Gateway backend. Defaults
-                to ``0.0.0.0/0``. Any other explicit list enables
-                allowlist mode (default deny). Use ``/32`` for single
-                hosts.
-            firewall_deny_ips (list[str] | None):
-                CIDRs always denied (evaluated before allow rules).
-                Defaults to an empty list.
         """
         self.server_name = server_name
         self.public_ip_name = public_ip_name
         self.target_service = target_service
         self.health_check_path = health_check_path
 
-        if firewall_allow_ips is None:
-            self.firewall_allow_ips = list(self.DEFAULT_FIREWALL_ALLOW_IPS)
-        else:
-            self.firewall_allow_ips = list(firewall_allow_ips)
-        self.firewall_deny_ips = (
-            [] if firewall_deny_ips is None else list(firewall_deny_ips))
         if certificate_name is None:
             self.certificate_name = \
                 self.get_certificate_name(self.server_name)
@@ -196,20 +180,6 @@ class IngressGCPGateway(BasePumpwoodDeployMicroservice):
                 name='ingress_gcp_gateway__gateway',
                 content=gateway__formatted),
         ]
-
-    @classmethod
-    def _firewall_allowlist_mode(cls, firewall_allow_ips: list[str]) -> bool:
-        """Return whether Armor should default-deny non-listed clients.
-
-        Args:
-            firewall_allow_ips (list[str]):
-                Effective allow CIDR list from the deploy layer.
-
-        Returns:
-            bool:
-                True when the list is not the default open allow.
-        """
-        return tuple(firewall_allow_ips) != cls.DEFAULT_FIREWALL_ALLOW_IPS
 
     @classmethod
     def _normalize_firewall_allow_ips(
@@ -299,30 +269,23 @@ class IngressGCPGateway(BasePumpwoodDeployMicroservice):
         _run_bash_script(ssl_policy_script)
 
         certificate_script = infrastructure__create_certificate.format(
-            region=region,
-            project_id=project_id,
-            domain=server_name,
-            dns_authorization_name=dns_authorization_name,
+            region=region, project_id=project_id,
+            domain=server_name, dns_authorization_name=dns_authorization_name,
             certificate_name=certificate_name)
         _run_bash_script(certificate_script)
 
         allow_ips = cls._normalize_firewall_allow_ips(firewall_allow_ips)
-        deny_ips = [] if firewall_deny_ips is None else list(
-            firewall_deny_ips)
+        deny_ips = (
+            [] if firewall_deny_ips is None
+            else list(firewall_deny_ips))
         AuxCloudArmor.create_infrastructure(
-            region=region,
-            project_id=project_id,
-            server_name=server_name,
-            firewall_allow_ips=allow_ips,
-            firewall_deny_ips=deny_ips,
-            allowlist_mode=cls._firewall_allowlist_mode(allow_ips))
+            region=region, project_id=project_id, server_name=server_name,
+            firewall_allow_ips=allow_ips, firewall_deny_ips=deny_ips)
 
     @classmethod
     def check_infrastructure(
             cls, region: str, project_id: str, server_name: str,
-            certificate_name: str | None = None,
-            firewall_allow_ips: list[str] | None = None,
-            firewall_deny_ips: list[str] | None = None) -> None:
+            certificate_name: str | None = None) -> None:
         """Check GKE regional Gateway ingress infrastructure.
 
         Args:
@@ -337,10 +300,6 @@ class IngressGCPGateway(BasePumpwoodDeployMicroservice):
                 Regional Certificate Manager certificate name to
                 verify. When omitted, defaults to
                 ``gateway-certificate--{slugified server_name}``.
-            firewall_allow_ips (list[str] | None):
-                Defaults to ``0.0.0.0/0``. Cloud Armor is always checked.
-            firewall_deny_ips (list[str] | None):
-                Defaults to ``[]``.
 
         Returns:
             None:

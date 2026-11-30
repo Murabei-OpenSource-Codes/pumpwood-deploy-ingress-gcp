@@ -1,9 +1,14 @@
-EXISTING_RULES=$(gcloud compute security-policies rules list \
-  --security-policy="{{ policy }}" \
+EXISTING_RULES=$(gcloud compute security-policies describe "{{ policy }}" \
   --region="{{ region }}" \
   --project="{{ project_id }}" \
-  --format="value(priority)" 2>/dev/null || true)
+  --flatten="rules[]" \
+  --format="value(rules.priority)" 2>/dev/null || true)
+# GCP keeps an immutable default rule at priority 2147483647.
+ARMOR_DEFAULT_RULE_PRIORITY=2147483647
 for PRIORITY in $EXISTING_RULES; do
+  if [ "$PRIORITY" = "$ARMOR_DEFAULT_RULE_PRIORITY" ]; then
+    continue
+  fi
   gcloud compute security-policies rules delete "$PRIORITY" \
     --security-policy="{{ policy }}" \
     --region="{{ region }}" \
@@ -15,7 +20,7 @@ gcloud compute security-policies rules create {{ rule.priority }} \
   --security-policy="{{ policy }}" \
   --region="{{ region }}" \
   --project="{{ project_id }}" \
-  --expression="{{ rule.expression }}" \
+  --src-ip-ranges="{{ rule.src_ip_ranges }}" \
   --action=deny-403 \
   --description="{{ rule.description }}"
 {% endfor %}
@@ -24,7 +29,7 @@ gcloud compute security-policies rules create {{ rule.priority }} \
   --security-policy="{{ policy }}" \
   --region="{{ region }}" \
   --project="{{ project_id }}" \
-  --expression="{{ rule.expression }}" \
+  --src-ip-ranges="{{ rule.src_ip_ranges }}" \
   --action=allow \
   --description="{{ rule.description }}"
 {% endfor %}
@@ -33,7 +38,7 @@ gcloud compute security-policies rules create {{ rule.priority }} \
   --security-policy="{{ policy }}" \
   --region="{{ region }}" \
   --project="{{ project_id }}" \
-  --expression="{{ rule.expression }}" \
+  --src-ip-ranges="{{ rule.src_ip_ranges }}" \
   --action=allow \
   --description="{{ rule.description }}"
 {% endfor %}
@@ -41,6 +46,6 @@ gcloud compute security-policies rules create {{ default_rule.priority }} \
   --security-policy="{{ policy }}" \
   --region="{{ region }}" \
   --project="{{ project_id }}" \
-  --expression="true" \
-  --action={{ default_rule.action }} \
+  --src-ip-ranges="{{ default_rule.src_ip_ranges }}" \
+  --action=deny-403 \
   --description="{{ default_rule.description }}"

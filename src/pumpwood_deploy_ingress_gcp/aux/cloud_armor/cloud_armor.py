@@ -1,7 +1,6 @@
 """Regional Cloud Armor policies for GKE Gateway backends."""
 import subprocess
 from importlib import resources
-
 from jinja2 import Template
 from slugify import slugify
 
@@ -49,10 +48,11 @@ _deploy__gateway__backend_armor = resources\
 class AuxCloudArmor:
     """Class-only helpers for Cloud Armor rules and manifests.
 
-    A regional policy is always provisioned. Deny rules run before allow
-    rules, then Google health-check CIDRs, then a default rule. Allow and
-    deny CIDR lists are supplied by ``IngressGCPGateway``. Do not
-    instantiate; call ``classmethod`` APIs only.
+    A regional policy is always provisioned. Rule order: deny rules
+    (basic mode, up to 10 CIDRs per rule), allow rules (same), health-
+    check allow rule(s), then default deny-all for ``*``. Lists are
+    supplied by ``IngressGCPGateway``. Do not instantiate; call
+    ``classmethod`` APIs only.
     """
 
     HEALTH_CHECK_CIDRS = (
@@ -61,10 +61,12 @@ class AuxCloudArmor:
     )
     """Google load balancer health check source ranges."""
 
+    HEALTH_CHECK_RULE_PRIORITY_START = 100
     DENY_RULE_PRIORITY_START = 1000
-    ALLOW_RULE_PRIORITY_START = 10000
-    HEALTH_CHECK_RULE_PRIORITY_START = 20000
-    DEFAULT_RULE_PRIORITY = 2147483647
+    ALLOW_RULE_PRIORITY_START = 2000
+    DEFAULT_RULE_PRIORITY = 10000
+    MAX_SRC_IP_RANGES_PER_RULE = 10
+    """Max CIDR count per basic rule (GCP API limit)."""
 
     @classmethod
     def get_armor_policy_name(cls, server_name: str) -> str:
@@ -105,8 +107,7 @@ class AuxCloudArmor:
     def create_infrastructure(
             cls, region: str, project_id: str, server_name: str,
             firewall_allow_ips: list[str],
-            firewall_deny_ips: list[str],
-            allowlist_mode: bool) -> None:
+            firewall_deny_ips: list[str]) -> None:
         """Create or sync a regional Cloud Armor policy.
 
         Args:
@@ -120,8 +121,6 @@ class AuxCloudArmor:
                 CIDR allow list (from deploy defaults).
             firewall_deny_ips (list[str]):
                 CIDR deny list.
-            allowlist_mode (bool):
-                When ``True``, default rule denies non-listed clients.
 
         Returns:
             None:
@@ -137,8 +136,7 @@ class AuxCloudArmor:
             project_id=project_id,
             armor_policy_name=armor_policy_name,
             firewall_allow_ips=firewall_allow_ips,
-            firewall_deny_ips=firewall_deny_ips,
-            allowlist_mode=allowlist_mode)
+            firewall_deny_ips=firewall_deny_ips)
         armor_script = _infrastructure__create_armor.format(
             region=region,
             project_id=project_id,
@@ -175,31 +173,32 @@ class AuxCloudArmor:
         _run_bash_script(check_armor_script)
 
     @classmethod
-    def _armor_cidr_expression(cls, cidr: str) -> str:
-        """Build a Cloud Armor match expression for one CIDR.
-
-        Args:
-            cidr (str):
-                IPv4 or IPv6 CIDR allowed in ``inIpRange``.
-
-        Returns:
-            str:
-                Expression string for ``--expression``.
-        """
-        safe_cidr = cidr.replace("'", "")
-        return (
-            "inIpRange(origin.ip, '{cidr}')"
-            .format(cidr=safe_cidr))
-
-    @classmethod
-    def _armor_rules_with_priority(
-            cls, cidrs: list[str], start_priority: int,
-            description: str) -> list[dict[str, int | str]]:
-        """Build Armor rule dicts with sequential priorities.
+    def _armor_src_ip_ranges_arg(cls, cidrs: list[str]) -> str:
+        """Format CIDRs for gcloud ``--src-ip-ranges``.
 
         Args:
             cidrs (list[str]):
-                CIDR strings for ``inIpRange`` expressions.
+                IPv4 or IPv6 CIDR strings.
+
+        Returns:
+            str:
+                Comma-separated values for ``--src-ip-ranges``.
+        """
+        return ",".join(cidr.strip() for cidr in cidrs)
+
+    @classmethod
+    def _armor_rules_for_cidrs(
+            cls, cidrs: list[str], start_priority: int,
+            description: str) -> list[dict[str, int | str]]:
+        """Build basic Cloud Armor rules (``--src-ip-ranges``).
+
+        One rule holds the full list when length is at most
+        ``MAX_SRC_IP_RANGES_PER_RULE``. GCP allows at most 10 CIDRs per
+        basic rule; additional rules use successive priorities.
+
+        Args:
+            cidrs (list[str]):
+                CIDR strings for ``--src-ip-ranges``.
             start_priority (int):
                 Priority of the first rule in the batch.
             description (str):
@@ -207,26 +206,36 @@ class AuxCloudArmor:
 
         Returns:
             list[dict[str, int | str]]:
-                Entries with ``priority``, ``expression``, and
-                ``description`` keys.
+                Empty when ``cidrs`` is empty; otherwise one or more
+                entries with ``priority``, ``src_ip_ranges``, and
+                ``description``.
         """
+        if not cidrs:
+            return []
+        max_per_rule = cls.MAX_SRC_IP_RANGES_PER_RULE
+        if len(cidrs) <= max_per_rule:
+            return [{
+                'priority': start_priority,
+                'src_ip_ranges': cls._armor_src_ip_ranges_arg(cidrs),
+                'description': description,
+            }]
         rules: list[dict[str, int | str]] = []
-        priority = start_priority
-        for cidr in cidrs:
+        rule_priority = start_priority
+        for offset in range(0, len(cidrs), max_per_rule):
+            chunk = cidrs[offset:offset + max_per_rule]
             rules.append({
-                'priority': priority,
-                'expression': cls._armor_cidr_expression(cidr),
+                'priority': rule_priority,
+                'src_ip_ranges': cls._armor_src_ip_ranges_arg(chunk),
                 'description': description,
             })
-            priority += 1
+            rule_priority += 1
         return rules
 
     @classmethod
-    def _build_armor_rules_sync(
-            cls, region: str, project_id: str, armor_policy_name: str,
-            firewall_allow_ips: list[str],
-            firewall_deny_ips: list[str],
-            allowlist_mode: bool) -> str:
+    def _build_armor_rules_sync(cls, region: str, project_id: str,
+                                armor_policy_name: str,
+                                firewall_allow_ips: list[str],
+                                firewall_deny_ips: list[str]) -> str:
         """Build bash that replaces Cloud Armor rules on a policy.
 
         Command text is rendered from ``bash__armor-rules-sync.jinja``.
@@ -242,40 +251,42 @@ class AuxCloudArmor:
                 Client CIDRs to allow.
             firewall_deny_ips (list[str]):
                 Client CIDRs to deny.
-            allowlist_mode (bool):
-                When ``True``, default rule is deny-403.
 
         Returns:
             str:
                 Bash script body (no shebang).
         """
-        if allowlist_mode:
-            default_action = "deny-403"
-            default_desc = "Default deny (allowlist mode)"
-        else:
-            default_action = "allow"
-            default_desc = "Default allow (open + deny rules)"
-
         template = Template(_bash__armor_rules_sync)
         return template.render(
             policy=armor_policy_name,
             region=region,
             project_id=project_id,
-            deny_rules=cls._armor_rules_with_priority(
-                firewall_deny_ips,
-                cls.DENY_RULE_PRIORITY_START,
-                "Pumpwood firewall deny list"),
-            allow_rules=cls._armor_rules_with_priority(
-                firewall_allow_ips,
-                cls.ALLOW_RULE_PRIORITY_START,
-                "Pumpwood firewall allow list"),
-            health_rules=cls._armor_rules_with_priority(
-                list(cls.HEALTH_CHECK_CIDRS),
-                cls.HEALTH_CHECK_RULE_PRIORITY_START,
-                "Google LB health checks"),
+
+            # Deny rules are used to deny specific CIDRs from
+            # accessing the backend.
+            deny_rules=cls._armor_rules_for_cidrs(
+                cidrs=firewall_deny_ips,
+                start_priority=cls.DENY_RULE_PRIORITY_START,
+                description="Pumpwood firewall deny list"),
+
+            # Allow rules are used to allow specific CIDRs to
+            # access the backend.
+            allow_rules=cls._armor_rules_for_cidrs(
+                cidrs=firewall_allow_ips,
+                start_priority=cls.ALLOW_RULE_PRIORITY_START,
+                description="Pumpwood firewall allow list"),
+
+            # Health check rules are used internally by Google Load Balancer.
+            health_rules=cls._armor_rules_for_cidrs(
+                cidrs=list(cls.HEALTH_CHECK_CIDRS),
+                start_priority=cls.HEALTH_CHECK_RULE_PRIORITY_START,
+                description="Google LB health checks"),
+
+            # Last rule is the default deny-all rule.
             default_rule={
                 'priority': cls.DEFAULT_RULE_PRIORITY,
-                'action': default_action,
-                'description': default_desc,
+                'src_ip_ranges': '*',
+                'action': 'deny-403',
+                'description': 'Default deny all',
             },
         )
