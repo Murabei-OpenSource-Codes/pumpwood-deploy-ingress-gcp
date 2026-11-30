@@ -2,8 +2,9 @@
 
 Satellite deploy package for **Pumpwood GKE Gateway ingress** on
 Kubernetes. It generates Gateway API manifests for a regional external
-managed load balancer with TLS termination and HTTP-to-HTTPS redirect —
-then hands them to
+managed load balancer with TLS termination, optional **Cloud Armor**
+client IP allow/deny lists, and HTTP-to-HTTPS redirect — then hands them
+to
 [`pumpwood-deploy`](https://github.com/Murabei-OpenSource-Codes/pumpwood-deploy)
 for apply.
 
@@ -13,7 +14,8 @@ Developed by [Murabei Data Science](https://murabei.com). BSD-3-Clause.
 
 Satellite Python package that renders GKE Gateway API manifests and
 optional ``gcloud`` helpers so Pumpwood stacks get a regional external
-HTTPS entrypoint on Google Cloud with a RESTRICTED SSL policy.
+HTTPS entrypoint on Google Cloud with a RESTRICTED SSL policy and
+regional Cloud Armor on the backend Service.
 
 ### Why this exists
 
@@ -22,7 +24,9 @@ Pumpwood needs TLS at the Google L7 load balancer without
 Certificate Manager plus Gateway API covers TLS termination and
 HTTP-to-HTTPS redirect while NGINX still handles CORS and headers.
 A RESTRICTED SSL policy disables weak ciphers such as 3DES on
-client-to-load-balancer traffic.
+client-to-load-balancer traffic. Cloud Armor enforces CIDR allow and
+deny lists before traffic reaches NGINX (evaluation at the Google L7
+load balancer, not inside the cluster).
 
 ### How it is used
 
@@ -33,10 +37,11 @@ manifests apply with the rest of the deploy bundle.
 
 ### Scope
 
-Owns Gateway, HTTPRoute, ``GCPGatewayPolicy``, and
-``HealthCheckPolicy`` templates plus Certificate Manager and SSL
-policy bootstrap scripts. Kong, RabbitMQ, and NGINX gateway images
-live in sibling ``pumpwood-deploy*`` packages.
+Owns Gateway, HTTPRoute, ``GCPGatewayPolicy``, ``GCPBackendPolicy``
+(Cloud Armor), and ``HealthCheckPolicy`` templates plus Certificate
+Manager, SSL policy, and regional Cloud Armor bootstrap scripts. Kong,
+RabbitMQ, and NGINX gateway images live in sibling ``pumpwood-deploy*``
+packages.
 
 <p align="center" width="60%">
   <img src="static_doc/sitelogo-horizontal.png" /> <br>
@@ -52,7 +57,7 @@ live in sibling ``pumpwood-deploy*`` packages.
 
 | Class | Role |
 |-------|------|
-| `IngressGCPGateway` | GKE regional Gateway ingress with Certificate Manager TLS and RESTRICTED SSL policy |
+| `IngressGCPGateway` | GKE regional Gateway ingress with Certificate Manager TLS, RESTRICTED SSL policy, and Cloud Armor IP filtering |
 
 ### Manifests produced
 
@@ -60,18 +65,21 @@ live in sibling ``pumpwood-deploy*`` packages.
 
 | Manifest | Kubernetes resources |
 |----------|----------------------|
-| `ingress_gcp_gateway__gateway` | Gateway `ingress-gcp-gateway`, `GCPGatewayPolicy`, HTTPRoutes for redirect and app traffic, `HealthCheckPolicy` |
+| `ingress_gcp_gateway__gateway` | Gateway `ingress-gcp-gateway`, `GCPGatewayPolicy`, HTTPRoutes for redirect and app traffic, `HealthCheckPolicy`, `GCPBackendPolicy` (Cloud Armor on `target_service`) |
 
 TLS terminates at the GKE L7 regional external managed load balancer
 using a regional Certificate Manager certificate referenced via
 ``networking.gke.io/cert-manager-certs``. A ``GCPGatewayPolicy``
 attaches the project SSL policy ``gateway-ssl-policy-restricted``.
 HTTP requests are redirected to HTTPS by an HTTPRoute filter.
+``GCPBackendPolicy`` attaches a per-host regional security policy to the
+Kubernetes Service behind the Gateway (default ``apigateway-nginx``).
 
 ```mermaid
 flowchart LR
     Client[Client] --> GW[GKE Gateway / TLS]
-    GW --> NGINX[apigateway-nginx]
+    GW --> Armor[Cloud Armor]
+    Armor --> NGINX[apigateway-nginx]
     NGINX --> Kong[load-balancer :8000]
     Kong --> MS[Microservices]
 ```
@@ -109,6 +117,8 @@ On GCP you also need:
   ``create_infrastructure``)
 - **Gateway API** enabled on the GKE cluster (``--gateway-api=standard``,
   also handled by ``create_infrastructure``)
+- **Regional Cloud Armor** policy for ``server_name`` (created by
+  ``create_infrastructure``; referenced from ``GCPBackendPolicy``)
 
 The GKE Gateway controller does **not** support ``ManagedCertificate``.
 Use Certificate Manager instead.
@@ -144,12 +154,16 @@ from pumpwood_deploy_ingress_gcp import IngressGCPGateway
 # Omit dns_authorization_name and certificate_name to get per-host
 # defaults: gateway-dns-auth--{slug} and
 # gateway-certificate--{slug} (slug = slugified server_name).
-# Also creates SSL policy gateway-ssl-policy-restricted.
+# Also creates SSL policy gateway-ssl-policy-restricted and a regional
+# Cloud Armor policy gateway-armor-policy--{slugified server_name}.
 IngressGCPGateway.create_infrastructure(
     region="southamerica-east1",
     project_id="my-gcp-project",
     server_name="app.example.com",
     cluster_name="my-gke-cluster",
+    # Optional IP firewall (see "Client IP firewall" below):
+    firewall_allow_ips=["0.0.0.0/0"],
+    firewall_deny_ips=[],
 )
 
 IngressGCPGateway.check_infrastructure(
@@ -160,7 +174,8 @@ IngressGCPGateway.check_infrastructure(
 ```
 
 Repeat ``check_infrastructure`` until the certificate state is
-``ACTIVE`` (SSL policy status is printed first).
+``ACTIVE``. Output order: SSL policy, certificate, Cloud Armor policy
+and rule table.
 
 ### Step 2 — Deploy NGINX gateway and Gateway ingress
 
@@ -208,6 +223,83 @@ no changes — safe for rolling image updates.
 
 ---
 
+## Client IP firewall (Cloud Armor)
+
+Cloud Armor runs on the **regional external managed load balancer**. It
+filters client IPs before requests reach the NGINX Service. Kubernetes
+manifests only **link** the policy; CIDR rules are created and updated
+with ``gcloud`` during ``create_infrastructure``.
+
+### Deploy flow
+
+| Step | What happens |
+|------|----------------|
+| 1. ``create_infrastructure`` | Creates policy ``gateway-armor-policy--{slugified server_name}`` in the same region as the Gateway, then reconciles IP rules. |
+| 2. ``create_deployment_file`` / ``deploy`` | Applies ``GCPBackendPolicy`` so the Gateway backend Service uses that policy name. |
+| 3. IP list change | Re-run ``create_infrastructure`` with new ``firewall_*`` lists (rules are replaced; immutable platform rule at priority ``2147483647`` is left untouched). |
+
+Slugification uses ``python-slugify`` on ``server_name`` (same convention
+as certificate names).
+
+### Rule evaluation order
+
+Lower priority numbers run first. The package provisions:
+
+| Priority band | Action | Purpose |
+|---------------|--------|---------|
+| 100 (+) | allow | Google load balancer health checks (``35.191.0.0/16``, ``130.211.0.0/22``) |
+| 1000 (+) | deny-403 | ``firewall_deny_ips`` (each CIDR list may span multiple rules) |
+| 2000 (+) | allow | ``firewall_allow_ips`` |
+| 10000 | deny-403 | Default deny ``*`` (everything not matched above) |
+
+Deny is evaluated **before** allow, so a CIDR on both lists is denied.
+More than **10 CIDRs** in one list are split into multiple rules (GCP
+limit); priorities increment within each band.
+
+### Common patterns
+
+**Open internet, block a few abusive IPs** (default posture):
+
+```python
+IngressGCPGateway.create_infrastructure(
+    region="southamerica-east1",
+    project_id="my-gcp-project",
+    server_name="app.example.com",
+    cluster_name="my-gke-cluster",
+    firewall_allow_ips=["0.0.0.0/0"],
+    firewall_deny_ips=["198.51.100.0/24"],
+)
+```
+
+**Corporate allowlist only** — omit ``0.0.0.0/0``; unmatched clients hit
+the default deny at priority 10000:
+
+```python
+firewall_allow_ips=[
+    "203.0.113.0/24",
+    "198.51.100.10/32",
+],
+firewall_deny_ips=[],
+```
+
+Large allowlists (dozens of office/VPN CIDRs) are supported; the
+package splits them into chunks of 10 per Cloud Armor rule automatically.
+
+### Infrastructure API (firewall)
+
+Firewall lists are **only** arguments to
+``IngressGCPGateway.create_infrastructure``. They are not constructor
+fields. Omitting both uses ``DEFAULT_FIREWALL_ALLOW_IPS`` (``0.0.0.0/0``)
+and an empty deny list.
+
+``check_infrastructure`` describes the regional policy and prints a rule
+table (priorities, actions, descriptions) after certificate checks.
+
+Implementation detail: helpers live in ``AuxCloudArmor`` (same package,
+``aux/cloud_armor``); callers typically use ``IngressGCPGateway`` only.
+
+---
+
 ## Configuration reference
 
 ### `IngressGCPGateway` (instance)
@@ -224,10 +316,14 @@ Class constant ``SSL_POLICY_NAME`` =
 ``gateway-ssl-policy-restricted`` (used by manifests and
 infrastructure scripts; not a constructor argument).
 
+Class constant ``DEFAULT_FIREWALL_ALLOW_IPS`` = ``("0.0.0.0/0",)`` (used
+when ``firewall_allow_ips`` is omitted on ``create_infrastructure``).
+
 ### `IngressGCPGateway.create_infrastructure` (classmethod)
 
 Creates proxy subnet, enables Gateway API, creates the RESTRICTED
-SSL policy, then provisions the Certificate Manager certificate.
+SSL policy, provisions the Certificate Manager certificate, then
+creates or reconciles the regional Cloud Armor policy and IP rules.
 
 | Parameter | Required | Default | Description |
 |-----------|----------|---------|-------------|
@@ -238,10 +334,13 @@ SSL policy, then provisions the Certificate Manager certificate.
 | `network_name` | No | `default` | VPC network for the proxy subnet |
 | `dns_authorization_name` | No | `gateway-dns-auth--{slugified server_name}` | Certificate Manager DNS auth name |
 | `certificate_name` | No | `gateway-certificate--{slugified server_name}` | Regional certificate name to create |
+| `firewall_allow_ips` | No | `0.0.0.0/0` (via ``DEFAULT_FIREWALL_ALLOW_IPS``) | CIDRs allowed after deny rules |
+| `firewall_deny_ips` | No | `[]` | CIDRs denied before allow rules |
 
 ### `IngressGCPGateway.check_infrastructure` (classmethod)
 
-Describes the SSL policy, then the certificate until ``ACTIVE``.
+Describes the SSL policy, the Certificate Manager certificate, then the
+Cloud Armor policy and rules.
 
 | Parameter | Required | Default | Description |
 |-----------|----------|---------|-------------|

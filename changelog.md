@@ -6,6 +6,38 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [0.0.10] - 2026-11-30
+
+### Added
+- ``AuxCloudArmor`` — regional Cloud Armor policy per ``server_name``
+  (``gateway-armor-policy--{slug}``); rule sync via
+  ``bash__armor-rules-sync.jinja``, create/check bash templates.
+- Client IP filtering on the regional external managed load balancer:
+  deny list (priority 1000+), allow list (2000+), Google health-check
+  ranges (100), default deny ``*`` (10000).
+- ``GCPBackendPolicy`` manifest ``deploy__gateway__backend-armor.yml``;
+  ``IngressGCPGateway.create_deployment_file`` appends it to the
+  Gateway bundle and binds Armor to ``target_service``.
+- ``IngressGCPGateway.create_infrastructure`` /
+  ``check_infrastructure`` — ``firewall_allow_ips`` and
+  ``firewall_deny_ips``; class constant
+  ``DEFAULT_FIREWALL_ALLOW_IPS`` (``0.0.0.0/0``).
+- Dependency ``jinja2`` (rule sync template rendering).
+
+### Changed
+- ``IngressGCPGateway.create_deployment_file`` — output includes
+  ``GCPBackendPolicy`` when Cloud Armor is enabled (always).
+
+### Fixed
+- List and reconcile rules with
+  ``gcloud compute security-policies describe`` (``rules list`` is not
+  available on current gcloud).
+- Rule sync skips the immutable platform default rule (priority
+  ``2147483647``).
+- Allow/deny lists longer than 10 CIDRs split into multiple rules (GCP
+  API limit per rule).
+
+
 ## [0.0.9] - 2026-08-27
 
 ### Added
