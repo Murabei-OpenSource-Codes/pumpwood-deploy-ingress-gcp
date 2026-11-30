@@ -1,0 +1,46 @@
+EXISTING_RULES=$(gcloud compute security-policies rules list \
+  --security-policy="{{ policy }}" \
+  --region="{{ region }}" \
+  --project="{{ project_id }}" \
+  --format="value(priority)" 2>/dev/null || true)
+for PRIORITY in $EXISTING_RULES; do
+  gcloud compute security-policies rules delete "$PRIORITY" \
+    --security-policy="{{ policy }}" \
+    --region="{{ region }}" \
+    --project="{{ project_id }}" \
+    --quiet || true
+done
+{% for rule in deny_rules %}
+gcloud compute security-policies rules create {{ rule.priority }} \
+  --security-policy="{{ policy }}" \
+  --region="{{ region }}" \
+  --project="{{ project_id }}" \
+  --expression="{{ rule.expression }}" \
+  --action=deny-403 \
+  --description="{{ rule.description }}"
+{% endfor %}
+{% for rule in allow_rules %}
+gcloud compute security-policies rules create {{ rule.priority }} \
+  --security-policy="{{ policy }}" \
+  --region="{{ region }}" \
+  --project="{{ project_id }}" \
+  --expression="{{ rule.expression }}" \
+  --action=allow \
+  --description="{{ rule.description }}"
+{% endfor %}
+{% for rule in health_rules %}
+gcloud compute security-policies rules create {{ rule.priority }} \
+  --security-policy="{{ policy }}" \
+  --region="{{ region }}" \
+  --project="{{ project_id }}" \
+  --expression="{{ rule.expression }}" \
+  --action=allow \
+  --description="{{ rule.description }}"
+{% endfor %}
+gcloud compute security-policies rules create {{ default_rule.priority }} \
+  --security-policy="{{ policy }}" \
+  --region="{{ region }}" \
+  --project="{{ project_id }}" \
+  --expression="true" \
+  --action={{ default_rule.action }} \
+  --description="{{ default_rule.description }}"

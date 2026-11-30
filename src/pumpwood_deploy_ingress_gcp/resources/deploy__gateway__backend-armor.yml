@@ -1,0 +1,12 @@
+---
+apiVersion: networking.gke.io/v1
+kind: GCPBackendPolicy
+metadata:
+  name: ingress-gcp-gateway-armor
+spec:
+  default:
+    securityPolicy: {armor_policy_name}
+  targetRef:
+    group: ""
+    kind: Service
+    name: {target_service}

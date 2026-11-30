@@ -15,7 +15,8 @@ classifiers = [
 ]
 dependencies = [
   'pumpwood-deploy',
-  'python-slugify'
+  'python-slugify',
+  'jinja2',
 ]
 
 [tool.poetry]

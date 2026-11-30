@@ -1,5 +1,6 @@
 pumpwood-deploy
 python-slugify
+jinja2
 diskcache
 pdoc
 orjson
