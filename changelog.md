@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [0.0.11] - 2026-12-14
+
+### Fixed
+- ``IngressGCPGateway.create_deployment_file`` — separate YAML documents
+  when appending ``GCPBackendPolicy`` so ``HealthCheckPolicy`` ``port:
+  80`` is not concatenated with the next ``---`` document separator
+  (invalid ``port: 80---`` in applied manifests).
+- ``deploy__gateway.yml`` — trailing newline at end of file.
+
+
 ## [0.0.10] - 2026-11-30
 
 ### Added
