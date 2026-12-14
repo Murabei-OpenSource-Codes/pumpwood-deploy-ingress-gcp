@@ -170,10 +170,12 @@ class IngressGCPGateway(BasePumpwoodDeployMicroservice):
             certificate_name=self.certificate_name,
             ssl_policy_name=self.SSL_POLICY_NAME,
             health_check_path=self.health_check_path)
+        armor_manifest = AuxCloudArmor.backend_policy_manifest(
+            self.server_name, self.target_service)
         gateway__formatted = (
-            gateway__formatted
-            + AuxCloudArmor.backend_policy_manifest(
-                self.server_name, self.target_service))
+            gateway__formatted.rstrip()
+            + "\n"
+            + armor_manifest.lstrip('\n'))
 
         return [
             PumpwoodDeployDeployment(
